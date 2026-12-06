@@ -21,6 +21,7 @@ export default function App() {
   const motionLayerRef = useRef(null);
   const audioRef = useRef(null);
   const audioGraphRef = useRef(null);
+  const pendingCtxRef = useRef(null);
   const surpriseTimerRef = useRef(null);
   const cropMetricsRef = useRef({
     sx: 0,
@@ -109,26 +110,44 @@ export default function App() {
     let lastBeatTime = 0;
     let lastTime = performance.now();
 
-    const ensureAudioGraph = () => {
-      if (audioGraphRef.current) return audioGraphRef.current;
+    // Only route audio through Web Audio AnalyserNode once AudioContext is actually
+    // running, so a suspended AudioContext never mutes direct <audio autoPlay> output.
+    const attachAnalyzerIfRunning = () => {
+      if (audioGraphRef.current) {
+        if (audioGraphRef.current.ctx.state === 'suspended') {
+          audioGraphRef.current.ctx.resume().catch(() => {});
+        }
+        return;
+      }
+
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return null;
+      if (!AudioCtx) return;
 
-      try {
-        const ctx = new AudioCtx();
-        const source = ctx.createMediaElementSource(audioEl);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        analyser.smoothingTimeConstant = 0.82;
+      const ctx = pendingCtxRef.current || new AudioCtx();
+      pendingCtxRef.current = ctx;
 
-        source.connect(analyser);
-        analyser.connect(ctx.destination);
+      const connect = () => {
+        if (audioGraphRef.current || ctx.state !== 'running') return;
+        try {
+          const source = ctx.createMediaElementSource(audioEl);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          analyser.smoothingTimeConstant = 0.82;
 
-        const freqData = new Uint8Array(analyser.frequencyBinCount);
-        audioGraphRef.current = { ctx, source, analyser, freqData };
-        return audioGraphRef.current;
-      } catch {
-        return null;
+          source.connect(analyser);
+          analyser.connect(ctx.destination);
+
+          const freqData = new Uint8Array(analyser.frequencyBinCount);
+          audioGraphRef.current = { ctx, source, analyser, freqData };
+        } catch {
+          // Audio element remains directly connected to speakers
+        }
+      };
+
+      if (ctx.state === 'running') {
+        connect();
+      } else {
+        ctx.resume().then(connect).catch(() => {});
       }
     };
 
@@ -140,47 +159,58 @@ export default function App() {
       window.removeEventListener('click', unlockOnGesture, true);
     };
 
-    const startPlayback = () => {
-      const graph = ensureAudioGraph();
+    const tryAutoplayUnmuted = () => {
+      audioEl.muted = false;
+      audioEl.volume = 1;
 
-      // Call play() and resume() synchronously in parallel without awaiting resume() first,
-      // because an un-gestured suspended AudioContext.resume() stays pending and would block play().
-      if (graph && graph.ctx.state === 'suspended') {
-        graph.ctx
-          .resume()
-          .then(() => {
-            if (!audioEl.paused) cleanupGestureListeners();
-          })
-          .catch(() => {});
+      if (!audioEl.paused && !audioEl.muted) {
+        attachAnalyzerIfRunning();
+        cleanupGestureListeners();
+        return;
       }
 
-      if (audioEl.paused) {
-        const playPromise = audioEl.play();
-        if (playPromise && typeof playPromise.then === 'function') {
-          playPromise
-            .then(() => {
-              if (!graph || graph.ctx.state === 'running') {
-                cleanupGestureListeners();
-              }
-            })
-            .catch(() => {});
-        }
+      const playPromise = audioEl.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            attachAnalyzerIfRunning();
+            cleanupGestureListeners();
+          })
+          .catch(() => {
+            // If browser blocks unmuted autoplay, pre-stream muted so first gesture unmutes instantly
+            if (audioEl.paused) {
+              audioEl.muted = true;
+              audioEl.play().catch(() => {});
+            }
+          });
       }
     };
 
-    // Start buffering and attempt immediate autoplay as early as possible
-    audioEl.load();
-    startPlayback();
+    // Attempt immediate unmuted autoplay on page open
+    tryAutoplayUnmuted();
 
     const onCanPlay = () => {
-      if (audioEl.paused) {
-        startPlayback();
+      if (audioEl.paused || audioEl.muted) {
+        tryAutoplayUnmuted();
       }
     };
     audioEl.addEventListener('canplay', onCanPlay, { once: true });
 
     function unlockOnGesture() {
-      startPlayback();
+      audioEl.muted = false;
+      audioEl.volume = 1;
+      attachAnalyzerIfRunning();
+      if (audioEl.paused) {
+        const p = audioEl.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            attachAnalyzerIfRunning();
+            cleanupGestureListeners();
+          }).catch(() => {});
+        }
+      } else {
+        cleanupGestureListeners();
+      }
     }
 
     window.addEventListener('pointerdown', unlockOnGesture, true);
@@ -196,7 +226,8 @@ export default function App() {
 
       const state = audioStateRef.current;
       const graph = audioGraphRef.current;
-      const isPlaying = !audioEl.paused && graph && graph.ctx.state === 'running';
+      const isPlaying =
+        !audioEl.paused && !audioEl.muted && graph && graph.ctx.state === 'running';
 
       let targetBass = 0;
       let targetMids = 0;
@@ -432,7 +463,7 @@ export default function App() {
 
   return (
     <main ref={stageRef} className="stage" onClick={handleStageClick}>
-      <audio ref={audioRef} src={bgmSrc} loop preload="auto" playsInline />
+      <audio ref={audioRef} src={bgmSrc} autoPlay loop preload="auto" playsInline />
       <motion.div
         className="parallax-layer"
         style={{
