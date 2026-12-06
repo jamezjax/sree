@@ -132,41 +132,59 @@ export default function App() {
       }
     };
 
-    const startPlayback = async () => {
+    const cleanupGestureListeners = () => {
+      window.removeEventListener('pointerdown', unlockOnGesture, true);
+      window.removeEventListener('mousedown', unlockOnGesture, true);
+      window.removeEventListener('touchstart', unlockOnGesture, true);
+      window.removeEventListener('keydown', unlockOnGesture, true);
+      window.removeEventListener('click', unlockOnGesture, true);
+    };
+
+    const startPlayback = () => {
       const graph = ensureAudioGraph();
+
+      // Call play() and resume() synchronously in parallel without awaiting resume() first,
+      // because an un-gestured suspended AudioContext.resume() stays pending and would block play().
       if (graph && graph.ctx.state === 'suspended') {
-        try {
-          await graph.ctx.resume();
-        } catch {
-          // Will retry on user gesture
-        }
+        graph.ctx
+          .resume()
+          .then(() => {
+            if (!audioEl.paused) cleanupGestureListeners();
+          })
+          .catch(() => {});
       }
 
       if (audioEl.paused) {
-        try {
-          await audioEl.play();
-        } catch {
-          // Browser autoplay policy waiting for first user gesture
+        const playPromise = audioEl.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              if (!graph || graph.ctx.state === 'running') {
+                cleanupGestureListeners();
+              }
+            })
+            .catch(() => {});
         }
       }
     };
 
-    // Attempt immediate autoplay on page open, and seamlessly unlock on any first gesture
+    // Start buffering and attempt immediate autoplay as early as possible
+    audioEl.load();
     startPlayback();
 
-    const unlockOnGesture = () => {
-      startPlayback().then(() => {
-        const graph = audioGraphRef.current;
-        if (!audioEl.paused && (!graph || graph.ctx.state === 'running')) {
-          window.removeEventListener('pointerdown', unlockOnGesture, true);
-          window.removeEventListener('touchstart', unlockOnGesture, true);
-          window.removeEventListener('keydown', unlockOnGesture, true);
-          window.removeEventListener('click', unlockOnGesture, true);
-        }
-      });
+    const onCanPlay = () => {
+      if (audioEl.paused) {
+        startPlayback();
+      }
     };
+    audioEl.addEventListener('canplay', onCanPlay, { once: true });
+
+    function unlockOnGesture() {
+      startPlayback();
+    }
 
     window.addEventListener('pointerdown', unlockOnGesture, true);
+    window.addEventListener('mousedown', unlockOnGesture, true);
     window.addEventListener('touchstart', unlockOnGesture, true);
     window.addEventListener('keydown', unlockOnGesture, true);
     window.addEventListener('click', unlockOnGesture, true);
@@ -245,10 +263,8 @@ export default function App() {
     return () => {
       cancelled = true;
       cancelAnimationFrame(rafId);
-      window.removeEventListener('pointerdown', unlockOnGesture, true);
-      window.removeEventListener('touchstart', unlockOnGesture, true);
-      window.removeEventListener('keydown', unlockOnGesture, true);
-      window.removeEventListener('click', unlockOnGesture, true);
+      audioEl.removeEventListener('canplay', onCanPlay);
+      cleanupGestureListeners();
     };
   }, []);
 
